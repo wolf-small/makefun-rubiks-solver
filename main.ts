@@ -806,7 +806,7 @@ const SATURATED = 14; // <=14 moves scores the maximum for every par in [14,16]
 // One improvement attempt on a cube: search for solutions of length <= cap (26 for a first
 // solution, best-1 afterwards) in the next axis/inverse variant. `state` carries the incumbent
 // best and the per-variant endpoint caches across slices.
-function attemptSolve(state, nodeSlice, forceVariant) {
+function attemptSolve(state, nodeSlice, forceVariant, forceMode) {
   nodesLimit = nodesUsed + nodeSlice;
   const variantIdx = forceVariant !== undefined ? forceVariant : state.variantIdx % state.variants.length;
   const variant = state.variants[variantIdx];
@@ -819,7 +819,7 @@ function attemptSolve(state, nodeSlice, forceVariant) {
     if (state.best === null) {
       const sol = firstSolveCube(variant.cube, variant.cache);
       if (sol !== null) out.best = sol;
-    } else if (state.attemptCount % 2 === 0) {
+    } else if (forceMode === 'ida' || (forceMode === undefined && state.attemptCount % 2 === 0)) {
       const sol = idaSolve(variant.cube, cap, variant.cache);
       if (sol !== null) out.best = sol;
     } else {
@@ -856,7 +856,7 @@ function solveAll(cubes) {
       variants.push({ cube: rc, cache: new Map(), cacheOpt: new Map(), faceBack: rot.faceBack, inverse: false });
       variants.push({ cube: invertCubie(rc), cache: new Map(), cacheOpt: new Map(), faceBack: rot.faceBack, inverse: true });
     }
-    return { cube, best: null, variants, variantIdx: 0, fails: 0, attemptCount: 0, bestVariant: 0 };
+    return { cube, best: null, variants, variantIdx: 0, fails: 0, attemptCount: 0, bestVariant: 0, deepCursor: 0, deepPhase: 0 };
   });
   // Phase A: every cube gets a first solution. Per-cube node cap so one pathological cube
   // cannot starve the rest; Phase B keeps feeding unsolved cubes first if any remain.
@@ -867,10 +867,10 @@ function solveAll(cubes) {
     let guard = 0;
     while (st.best === null && guard++ < 12 && nodesUsed - startNodes < 9000000) attemptSolve(st, FIRST_SLICE);
   }
-  // Phase B: marginal-gain allocation until the global node budget is spent. The expected
-  // gain of the next one-move improvement is decayed by consecutive failed attempts at the
-  // current length, so budget rotates instead of starving on one hard cube. Phase B stops
-  // DEEP_RESERVE nodes short so Phase C can spend them on deep attempts.
+  // Phase B1 (breadth): marginal-gain allocation with shallow rotating slices. The
+  // expected gain of the next one-move improvement is decayed by consecutive failed
+  // attempts at the current length, so budget rotates instead of starving on one hard
+  // cube. Breadth reliably brings every cube to its shallow-search best (19-20).
   for (;;) {
     let pick = null;
     let pickGain = -1;
@@ -880,13 +880,35 @@ function solveAll(cubes) {
       if (g > pickGain) { pickGain = g; pick = st; }
     }
     if (pick === null) break;
-    if (nodesUsed + IMPROVE_SLICE > TOTAL_NODE_BUDGET - DEEP_RESERVE) break;
+    if (nodesUsed + IMPROVE_SLICE > BREADTH_CAP) break;
     attemptSolve(pick, IMPROVE_SLICE);
   }
-  // Phase C: deep attempts for cubes still stuck at >= DEEP_MIN_LEN moves. Each gets one
-  // DEEP_SLICE search on the variant that produced its incumbent (its endpoint caches carry
-  // proven bounds, so the deep slice continues where shallow slices stopped), worst cube
-  // first. Any reserve left over falls back to Phase B allocation so no budget is wasted.
+  // Phase B2 (depth): cubes still at >= DEEP_MIN_LEN get deep 1M slices as idaSolve /
+  // searchCube pairs per variant, cursor starting at variant 0. idaSolve restarts its
+  // phase-1 DFS every slice, so it only completes a cap-(best-1) proof inside a slice
+  // of ~1M+ nodes on a favorable variant; 300k rotating slices never gave it that
+  // (verified: 90M nodes of breadth changed nothing, one 1M idaSolve slice cracked 18).
+  // Picks follow marginal gain (19s before 20s), which is what gets the crackable cube
+  // its variant-0 idaSolve pair inside the B2 budget.
+  for (;;) {
+    let pick = null;
+    let pickGain = -1;
+    for (const st of states) {
+      if (st.best === null || st.best.length < DEEP_MIN_LEN) continue;
+      if (st.deepCursor >= st.variants.length) continue;
+      const g = EXPECTED_GAIN[Math.min(st.best.length, 63)] / (1 + st.fails);
+      if (g > pickGain) { pickGain = g; pick = st; }
+    }
+    if (pick === null) break;
+    if (nodesUsed + DEEP2_SLICE > TOTAL_NODE_BUDGET - DEEP_RESERVE) break;
+    attemptSolve(pick, DEEP2_SLICE, pick.deepCursor, pick.deepPhase === 0 ? 'ida' : 'search');
+    if (pick.deepPhase === 0) pick.deepPhase = 1;
+    else { pick.deepPhase = 0; pick.deepCursor++; }
+  }
+  // Phase C: deep attempts for cubes still stuck at >= DEEP_MIN_LEN moves. Each gets
+  // DEEP_SLICE searches on the variant that produced its incumbent (its endpoint caches
+  // carry proven bounds, so the deep slice continues where shallow slices stopped),
+  // worst cube first. Any reserve left over falls back to breadth allocation.
   for (;;) {
     let pick = null;
     for (const st of states) {
@@ -898,7 +920,7 @@ function solveAll(cubes) {
     if (pick === null) break;
     if (nodesUsed + DEEP_SLICE > TOTAL_NODE_BUDGET) break;
     pick.deepTries = (pick.deepTries || 0) + 1;
-    attemptSolve(pick, DEEP_SLICE, pick.bestVariant);
+    attemptSolve(pick, DEEP_SLICE, pick.bestVariant, pick.deepTries % 2 === 1 ? 'ida' : 'search');
   }
   for (;;) {
     let pick = null;
@@ -920,11 +942,13 @@ function solveAll(cubes) {
 // 1.25-1.40x slower), still leaving a wide margin under the 60 s wall.
 const FIRST_SLICE = 3000000;
 const IMPROVE_SLICE = 300000;
+const DEEP2_SLICE = 1000000;
+const BREADTH_CAP = 30000000;
 const TOTAL_NODE_BUDGET = 52000000;
 // Phase C deep attempts: cubes still stuck at >= DEEP_MIN_LEN moves after Phase B get one
 // deep slice on the variant that produced their incumbent, paid from this reserve.
-const DEEP_SLICE = 3000000;
-const DEEP_RESERVE = 12000000;
+const DEEP_SLICE = 4000000;
+const DEEP_RESERVE = 8000000;
 const DEEP_MIN_LEN = 19;
 
 // ------------------------------------------------------------------------ I/O
