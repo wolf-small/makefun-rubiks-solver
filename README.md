@@ -14,3 +14,6 @@ A Rubik's Cube solver implementing the Kociemba two-phase algorithm from scratch
 - Every solution is verified by replaying it on the input cube before it is written.
 
 Entry for the make.fun bounty: https://make.fun/bounty/rubiks-cube-solver-01-run-20261206
+
+Repository: https://github.com/wolf-small/makefun-rubiks-solver
+Join make.fun with referral code `fgexgqbt`: https://make.fun/?ref=fgexgqbt
