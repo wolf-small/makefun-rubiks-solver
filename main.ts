@@ -806,9 +806,10 @@ const SATURATED = 14; // <=14 moves scores the maximum for every par in [14,16]
 // One improvement attempt on a cube: search for solutions of length <= cap (26 for a first
 // solution, best-1 afterwards) in the next axis/inverse variant. `state` carries the incumbent
 // best and the per-variant endpoint caches across slices.
-function attemptSolve(state, nodeSlice) {
+function attemptSolve(state, nodeSlice, forceVariant) {
   nodesLimit = nodesUsed + nodeSlice;
-  const variant = state.variants[state.variantIdx % state.variants.length];
+  const variantIdx = forceVariant !== undefined ? forceVariant : state.variantIdx % state.variants.length;
+  const variant = state.variants[variantIdx];
   state.variantIdx++;
   state.attemptCount++;
   const cap = state.best === null ? 26 : state.best.length - 1;
@@ -832,6 +833,7 @@ function attemptSolve(state, nodeSlice) {
     moves = moves.map((m) => variant.faceBack[(m / 3) | 0] * 3 + (m % 3));
     if ((state.best === null || moves.length < state.best.length) && verify(state.cube, moves)) {
       state.best = moves;
+      state.bestVariant = variantIdx;
       state.fails = 0;
       return;
     }
@@ -854,7 +856,7 @@ function solveAll(cubes) {
       variants.push({ cube: rc, cache: new Map(), cacheOpt: new Map(), faceBack: rot.faceBack, inverse: false });
       variants.push({ cube: invertCubie(rc), cache: new Map(), cacheOpt: new Map(), faceBack: rot.faceBack, inverse: true });
     }
-    return { cube, best: null, variants, variantIdx: 0, fails: 0, attemptCount: 0 };
+    return { cube, best: null, variants, variantIdx: 0, fails: 0, attemptCount: 0, bestVariant: 0 };
   });
   // Phase A: every cube gets a first solution. Per-cube node cap so one pathological cube
   // cannot starve the rest; Phase B keeps feeding unsolved cubes first if any remain.
@@ -867,7 +869,37 @@ function solveAll(cubes) {
   }
   // Phase B: marginal-gain allocation until the global node budget is spent. The expected
   // gain of the next one-move improvement is decayed by consecutive failed attempts at the
-  // current length, so budget rotates instead of starving on one hard cube.
+  // current length, so budget rotates instead of starving on one hard cube. Phase B stops
+  // DEEP_RESERVE nodes short so Phase C can spend them on deep attempts.
+  for (;;) {
+    let pick = null;
+    let pickGain = -1;
+    for (const st of states) {
+      if (st.best !== null && st.best.length <= SATURATED) continue;
+      const g = st.best === null ? Infinity : EXPECTED_GAIN[Math.min(st.best.length, 63)] / (1 + st.fails);
+      if (g > pickGain) { pickGain = g; pick = st; }
+    }
+    if (pick === null) break;
+    if (nodesUsed + IMPROVE_SLICE > TOTAL_NODE_BUDGET - DEEP_RESERVE) break;
+    attemptSolve(pick, IMPROVE_SLICE);
+  }
+  // Phase C: deep attempts for cubes still stuck at >= DEEP_MIN_LEN moves. Each gets one
+  // DEEP_SLICE search on the variant that produced its incumbent (its endpoint caches carry
+  // proven bounds, so the deep slice continues where shallow slices stopped), worst cube
+  // first. Any reserve left over falls back to Phase B allocation so no budget is wasted.
+  for (;;) {
+    let pick = null;
+    for (const st of states) {
+      if (st.best === null || st.best.length < DEEP_MIN_LEN) continue;
+      if ((st.deepTries || 0) >= 2) continue;
+      if (pick === null || st.best.length > pick.best.length ||
+          (st.best.length === pick.best.length && st.fails < pick.fails)) pick = st;
+    }
+    if (pick === null) break;
+    if (nodesUsed + DEEP_SLICE > TOTAL_NODE_BUDGET) break;
+    pick.deepTries = (pick.deepTries || 0) + 1;
+    attemptSolve(pick, DEEP_SLICE, pick.bestVariant);
+  }
   for (;;) {
     let pick = null;
     let pickGain = -1;
@@ -884,9 +916,16 @@ function solveAll(cubes) {
 }
 
 // Node budgets (calibrated so the whole set runs well inside the 60 s wall on a slower server).
+// v5.1: 36M nodes ran ~20 s locally; 52M targets ~28 s locally (~35-41 s on a server
+// 1.25-1.40x slower), still leaving a wide margin under the 60 s wall.
 const FIRST_SLICE = 3000000;
 const IMPROVE_SLICE = 300000;
-const TOTAL_NODE_BUDGET = 36000000;
+const TOTAL_NODE_BUDGET = 52000000;
+// Phase C deep attempts: cubes still stuck at >= DEEP_MIN_LEN moves after Phase B get one
+// deep slice on the variant that produced their incumbent, paid from this reserve.
+const DEEP_SLICE = 3000000;
+const DEEP_RESERVE = 12000000;
+const DEEP_MIN_LEN = 19;
 
 // ------------------------------------------------------------------------ I/O
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
